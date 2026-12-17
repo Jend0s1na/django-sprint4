@@ -2,12 +2,13 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import Category, Comment, Post
+from .models import Category, Comment, Location, Post
 
 User = get_user_model()
 
@@ -80,7 +81,7 @@ class BlogWorkflowsTests(TestCase):
         self.assertTemplateUsed(response, 'blog/create.html')
         self.assertTrue(Post.objects.filter(pk=self.post.pk).exists())
 
-    def test_create_ignores_forged_author_and_publication_flag(self):
+    def test_create_ignores_forged_author(self):
         self.client.force_login(self.author)
         response = self.client.post(reverse('blog:create_post'), {
             'title': 'Новая публикация',
@@ -88,7 +89,7 @@ class BlogWorkflowsTests(TestCase):
             'pub_date': '2020-01-01T10:00',
             'category': self.category.pk,
             'author': self.reader.pk,
-            'is_published': False,
+            'is_published': True,
         })
         self.assertRedirects(
             response, reverse('blog:profile', args=[self.author.username]),
@@ -96,6 +97,75 @@ class BlogWorkflowsTests(TestCase):
         post = Post.objects.get(title='Новая публикация')
         self.assertEqual(post.author, self.author)
         self.assertTrue(post.is_published)
+
+    def test_author_can_create_publish_and_unpublish_draft(self):
+        self.client.force_login(self.author)
+        response = self.client.get(reverse('blog:create_post'))
+        self.assertContains(response, 'name="pub_date"')
+        self.assertContains(response, 'name="is_published"')
+        data = {
+            'title': 'Черновик', 'text': 'Текст черновика',
+            'pub_date': '2020-01-01T10:00', 'category': self.category.pk,
+        }
+        response = self.client.post(reverse('blog:create_post'), data)
+        self.assertRedirects(
+            response, reverse('blog:profile', args=[self.author.username]),
+        )
+        post = Post.objects.get(title='Черновик')
+        self.assertFalse(post.is_published)
+        edit_url = reverse('blog:edit_post', args=[post.pk])
+        detail_url = reverse('blog:post_detail', args=[post.pk])
+        reader = Client()
+        self.assertEqual(reader.get(detail_url).status_code, 404)
+        for published in (True, False):
+            with self.subTest(published=published):
+                if published:
+                    data['is_published'] = 'on'
+                else:
+                    data.pop('is_published')
+                self.assertRedirects(
+                    self.client.post(edit_url, data), detail_url,
+                )
+                post.refresh_from_db()
+                self.assertEqual(post.is_published, published)
+                self.assertEqual(
+                    reader.get(detail_url).status_code,
+                    200 if published else 404,
+                )
+                self.assertContains(self.client.get(detail_url), post.title)
+                self.assertEqual(
+                    self.client.get(edit_url).context['form'][
+                        'is_published'
+                    ].value(), published,
+                )
+
+    def test_deleted_category_preserves_post_and_owner_pages(self):
+        self.category.delete()
+        self.post.refresh_from_db()
+        self.assertIsNone(self.post.category_id)
+        detail_url = reverse('blog:post_detail', args=[self.post.pk])
+        profile_url = reverse('blog:profile', args=[self.author.username])
+        self.assertEqual(self.client.get(detail_url).status_code, 404)
+        self.assertNotContains(self.client.get(profile_url), self.post.title)
+        self.client.force_login(self.author)
+        for url in (profile_url, detail_url):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertContains(response, self.post.title)
+                self.assertContains(response, 'Без категории')
+                self.assertNotContains(response, '/category//')
+
+    def test_all_four_models_are_available_in_admin(self):
+        staff = User.objects.create_superuser(
+            username='administrator', password='Test-Admin-7429!',
+        )
+        self.client.force_login(staff)
+        for model in (Category, Location, Post, Comment):
+            with self.subTest(model=model):
+                self.assertTrue(admin.site.is_registered(model))
+                self.assertEqual(self.client.get(reverse(
+                    f'admin:blog_{model._meta.model_name}_changelist',
+                )).status_code, 200)
 
     def test_profile_edit_changes_current_user_only(self):
         self.client.force_login(self.author)
